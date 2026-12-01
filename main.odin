@@ -13,6 +13,7 @@ import "core:strings"
 import "core:time"
 import "core:thread"
 import "core:encoding/endian"
+import "core:mem"
 
 import mu "../common/microui_modified"
 import ss "../common/smallstrings"
@@ -47,13 +48,17 @@ request_to_bytes :: proc(dst: []u8, request: Request) {
 
 get_latest_vault :: proc(current_vault: ^crypto_core.Vault, user_id: ss.SmallString(255)) -> bool {
 	// make connection to server and fetch vault
-	server_endpoint, _ := net.parse_endpoint("127.0.0.1:5000")
-
-	connection, connection_status := noise_net.initiate_connection_all_the_way(server_endpoint)
-	if connection_status != .ok {
+	server_endpoint, parsed_correctly := net.parse_endpoint("127.0.0.1:5000")
+	if !parsed_correctly {
+		panic("Failed to parse endpoint correctly")
+	}
+	connection, connection_error := noise_net.initiate_connection(server_endpoint)
+	if connection_error != .none {
 		return false
 	} else {
 		fmt.println("Connected to server")
+		fmt.println("cipherstate: ")
+		fmt.println(connection.cipherstates.c1_i_to_r)
 	}
 
 	request := Request{kind = .FetchVault, user_id = ss.from_string("test", 255), auth_token = 5}
@@ -61,21 +66,24 @@ get_latest_vault :: proc(current_vault: ^crypto_core.Vault, user_id: ss.SmallStr
 	request_bytes : [size_of(Request)]u8
 	request_to_bytes(request_bytes[:], request)
 
-	assert(len(request_bytes) == size_of(Request)+16)
-	status := noise_net.alt_send_data(&connection, request_bytes[:])
-	if status != .ok {
+	status := noise_net.encrypt_and_send(&connection, request_bytes[:])
+	if status != .none {
 		fmt.println("Request sending status: ", status)
 		return false
 	} else {
 		fmt.println("request sent successfully")
 	}
 
-	unverified_vault_slice := slice.from_ptr(current_vault, 1)
-	unverified_vault := slice.to_bytes(unverified_vault_slice)
+	unverified_vault, recv_status := noise_net.receive_and_decrypt(&connection, context.allocator)
 
-	recv_status := noise_net.alt_receive_data(&connection, unverified_vault, expected_len = u64(len(unverified_vault)))
+	if crypto_core.blob_is_valid(unverified_vault) {
+		current_vault_pointer := rawptr((current_vault))
+		mem.copy(current_vault_pointer, rawptr(raw_data(unverified_vault)), size_of(crypto_core.Vault))
+		slice.zero(unverified_vault)
+		delete(unverified_vault, context.allocator)
+	}
 
-	if recv_status != .ok {
+	if recv_status != .none {
 		fmt.println("vault_reception status: ", recv_status)
 		return false
 	} else {
